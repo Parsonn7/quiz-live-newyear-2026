@@ -32,14 +32,26 @@ const hostJokes = [
   'Время блеснуть эрудицией ярче новогодней гирлянды.'
 ];
 function decorateFallback(q){ return {...q, host_line:hostJokes[Math.floor(Math.random()*hostJokes.length)], fact:q.fact||'Факт дня: хороший вопрос запоминается лучше, чем пароль от Wi‑Fi.'}; }
-function room(id){ if(!rooms.has(id)) rooms.set(id,{players:new Map(),question:null,used:[],started:false}); return rooms.get(id); }
+function room(id){
+  if(!rooms.has(id)) rooms.set(id,{players:new Map(),hostId:null,question:null,round:0,totalRounds:20,answered:new Set(),pending:{category:'Еда и тело',value:100},started:false,finished:false});
+  return rooms.get(id);
+}
 function broadcast(id, message){ const r=rooms.get(id); if(!r)return; const data=JSON.stringify(message); r.players.forEach(p=>{if(p.ws.readyState===WebSocket.OPEN)p.ws.send(data)}); }
-function snapshot(id){ const r=room(id); return {type:'state',room:id,started:r.started,question:r.question,players:[...r.players.values()].map(({ws,...p})=>p)}; }
+function snapshot(id){ const r=room(id); return {type:'state',room:id,started:r.started,finished:r.finished,round:r.round,totalRounds:r.totalRounds,question:r.question,answeredCount:r.answered.size,playerCount:r.players.size,players:[...r.players.values()].map(({ws,...p})=>p)}; }
+function allAnswered(r){ return r.players.size>0 && r.answered.size>=r.players.size; }
+function winner(r){ return [...r.players.values()].sort((a,b)=>b.score-a.score)[0]||null; }
+async function startQuestion(roomId, category, value){
+  const r=room(roomId);
+  if(r.finished) return {error:'Игра уже завершена'};
+  if(r.question && !allAnswered(r)) return {error:'Ждём ответы всех игроков'};
+  if(r.round>=r.totalRounds) return {error:'Все 20 вопросов уже сыграны'};
+  const q=await generateQuestion(category,value); r.pending={category,value}; r.round+=1; r.question=q; r.answered.clear(); r.started=true; broadcast(roomId,{type:'question',question:q,round:r.round,totalRounds:r.totalRounds,answeredCount:0,playerCount:r.players.size}); broadcast(roomId,snapshot(roomId));
+}
 async function generateQuestion(category='Разное', value=300){
   const key=process.env.OPENAI_API_KEY;
   if(!key) return decorateFallback(fallback.find(x=>x.category===category&&x.value===value)||fallback[Math.floor(Math.random()*fallback.length)]);
   const endpoint=process.env.OPENAI_BASE_URL||'https://api.openai.com/v1/chat/completions';
-  const body={model:process.env.OPENAI_MODEL||'gpt-4o-mini',temperature:.8,response_format:{type:'json_object'},messages:[{role:'system',content:'Ты весёлый ведущий русскоязычной новогодней викторины для компании друзей. Отвечай только JSON с полями category, value, question, answers (массив из 4 строк), correct (индекс 0-3), host_line, fact. Придумывай вопросы, которые вызывают реакцию «серьёзно?!». Используй неожиданные факты о еде, теле, животных, космосе, истории и странных обычаях. Подойдут форматы «что из этого правда», сравнения по времени и вопросы с неожиданным объяснением. Не делай школьные вопросы вроде столиц и дат без необычного поворота. Вопрос должен быть проверяемым, понятным и подходить по сложности к стоимости. Не используй спорные или непроверяемые утверждения. В fact дай короткое удивительное пояснение после ответа.'},{role:'user',content:`Сгенерируй весёлый новогодний вопрос категории ${category} стоимостью ${value} баллов. Добавь шутливую реплику ведущего и короткий интересный факт.`}]};
+  const body={model:process.env.OPENAI_MODEL||'gpt-4o-mini',temperature:.9,response_format:{type:'json_object'},messages:[{role:'system',content:'Ты весёлый ведущий русскоязычной новогодней викторины для компании друзей. Отвечай только JSON с полями category, value, question, answers (массив из 4 строк), correct (индекс 0-3), host_line, fact. Придумывай вопросы, которые вызывают реакцию «серьёзно?!». Используй неожиданные факты о еде, теле, животных, космосе, истории и странных обычаях. Подойдут форматы «что из этого правда», сравнения по времени и вопросы с неожиданным объяснением. Не делай школьные вопросы вроде столиц и дат без необычного поворота. Вопрос должен быть проверяемым, понятным и подходить по сложности к стоимости. Не используй спорные или непроверяемые утверждения. В fact дай короткое удивительное пояснение после ответа.'},{role:'user',content:`Сгенерируй весёлый вопрос категории ${category} стоимостью ${value} баллов. Добавь современную шутку ведущего и короткий удивительный факт.`}]};
   const response=await fetch(endpoint,{method:'POST',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(!response.ok) throw new Error(`AI API ${response.status}`);
   const json=await response.json(); return JSON.parse(json.choices[0].message.content);
@@ -53,10 +65,9 @@ const server=http.createServer(async(req,res)=>{
 });
 const wss=new WebSocket.Server({server});
 wss.on('connection',ws=>{let roomId=null;ws.on('message',async raw=>{try{const msg=JSON.parse(raw);roomId=(msg.room||roomId||'QZ4821').toUpperCase();const r=room(roomId);
-  if(msg.type==='join'){const id=crypto.randomUUID();ws.playerId=id;r.players.set(id,{id,name:String(msg.name||'Игрок').slice(0,20),score:0,emoji:msg.emoji||'🎄',ws});ws.send(JSON.stringify({type:'joined',id,room:roomId}));broadcast(roomId,snapshot(roomId));}
-  if(msg.type==='start'){r.started=true;broadcast(roomId,snapshot(roomId));}
-  if(msg.type==='select'){broadcast(roomId,{type:'selection',value:msg.value,by:ws.playerId});}
-  if(msg.type==='new_question'){const q=await generateQuestion(msg.category,msg.value);r.question=q;broadcast(roomId,{type:'question',question:q});}
-  if(msg.type==='answer'){const p=r.players.get(ws.playerId);if(p){if(msg.correct)p.score+=Number(msg.value||0);broadcast(roomId,snapshot(roomId));}}
- }catch(e){ws.send(JSON.stringify({type:'error',message:'Ошибка сообщения'}));}});ws.on('close',()=>{if(roomId&&rooms.has(roomId)){rooms.get(roomId).players.delete(ws.playerId);broadcast(roomId,snapshot(roomId));}});});
+  if(msg.type==='join'){const id=crypto.randomUUID();ws.playerId=id;const isHost=!r.hostId;if(isHost)r.hostId=id;r.players.set(id,{id,name:String(msg.name||'Игрок').slice(0,20),score:0,questions:0,isHost,emoji:msg.emoji||'🎄',ws});ws.send(JSON.stringify({type:'joined',id,room:roomId,isHost}));broadcast(roomId,snapshot(roomId));}
+  if(msg.type==='start' || msg.type==='new_question'){if(ws.playerId!==r.hostId){ws.send(JSON.stringify({type:'blocked',message:'Только ведущий может запускать следующий вопрос'}));}else{const result=await startQuestion(roomId,msg.category||r.pending.category,msg.value||r.pending.value);if(result?.error)ws.send(JSON.stringify({type:'blocked',message:result.error}));}}
+  if(msg.type==='select'){if(ws.playerId===r.hostId){r.pending={category:msg.category||r.pending.category,value:Number(msg.value)||r.pending.value};broadcast(roomId,{type:'selection',category:r.pending.category,value:r.pending.value,by:ws.playerId});}}
+  if(msg.type==='answer'){const p=r.players.get(ws.playerId);if(p&&r.question&&!r.answered.has(ws.playerId)&&!r.finished){r.answered.add(ws.playerId);p.questions=r.round;if(msg.correct)p.score+=Number(msg.value||r.question.value||0);broadcast(roomId,snapshot(roomId));if(allAnswered(r)){if(r.round>=r.totalRounds){r.finished=true;const w=winner(r);broadcast(roomId,{type:'game_over',winner:w?{name:w.name,score:w.score}:null,players:[...r.players.values()].map(({ws,...x})=>x)});}else broadcast(roomId,{type:'round_complete',round:r.round,totalRounds:r.totalRounds});}}}
+ }catch(e){ws.send(JSON.stringify({type:'error',message:'Ошибка сообщения'}));}});ws.on('close',()=>{if(roomId&&rooms.has(roomId)){const r=rooms.get(roomId);const wasHost=ws.playerId===r.hostId;r.players.delete(ws.playerId);if(wasHost){const next=r.players.values().next().value;if(next){r.hostId=next.id;next.isHost=true;next.ws.send(JSON.stringify({type:'host_granted'}));}else r.hostId=null;}broadcast(roomId,snapshot(roomId));}});});
 server.listen(PORT,()=>console.log(`Quiz Live: http://localhost:${PORT}`));
