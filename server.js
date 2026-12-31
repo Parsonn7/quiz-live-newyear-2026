@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const WebSocket = require('ws');
 
 const PORT = Number(process.env.PORT || 4173);
+const HOST_PASSWORD = process.env.HOST_PASSWORD || 'snowman2026';
 const ROOT = __dirname;
 const rooms = new Map();
 const fallback = [
@@ -65,9 +66,9 @@ const server=http.createServer(async(req,res)=>{
 });
 const wss=new WebSocket.Server({server});
 wss.on('connection',ws=>{let roomId=null;ws.on('message',async raw=>{try{const msg=JSON.parse(raw);roomId=(msg.room||roomId||'QZ4821').toUpperCase();const r=room(roomId);
-  if(msg.type==='join'){const id=crypto.randomUUID();ws.playerId=id;const isHost=!r.hostId;if(isHost)r.hostId=id;r.players.set(id,{id,name:String(msg.name||'Игрок').slice(0,20),score:0,questions:0,isHost,emoji:msg.emoji||'🎄',ws});ws.send(JSON.stringify({type:'joined',id,room:roomId,isHost}));broadcast(roomId,snapshot(roomId));}
+  if(msg.type==='join'){const id=crypto.randomUUID();ws.playerId=id;const wantsHost=String(msg.hostPassword||'')===HOST_PASSWORD;const isHost=wantsHost&&!r.hostId;if(isHost)r.hostId=id;r.players.set(id,{id,name:String(msg.name||'Игрок').slice(0,20),score:0,questions:0,isHost,emoji:msg.emoji||'🎄',ws});ws.send(JSON.stringify({type:'joined',id,room:roomId,isHost,hostDenied:wantsHost&&!isHost}));broadcast(roomId,snapshot(roomId));}
   if(msg.type==='start' || msg.type==='new_question'){if(ws.playerId!==r.hostId){ws.send(JSON.stringify({type:'blocked',message:'Только ведущий может запускать следующий вопрос'}));}else{const result=await startQuestion(roomId,msg.category||r.pending.category,msg.value||r.pending.value);if(result?.error)ws.send(JSON.stringify({type:'blocked',message:result.error}));}}
   if(msg.type==='select'){if(ws.playerId===r.hostId){r.pending={category:msg.category||r.pending.category,value:Number(msg.value)||r.pending.value};broadcast(roomId,{type:'selection',category:r.pending.category,value:r.pending.value,by:ws.playerId});}}
   if(msg.type==='answer'){const p=r.players.get(ws.playerId);if(p&&r.question&&!r.answered.has(ws.playerId)&&!r.finished){r.answered.add(ws.playerId);p.questions=r.round;if(msg.correct)p.score+=Number(msg.value||r.question.value||0);broadcast(roomId,snapshot(roomId));if(allAnswered(r)){if(r.round>=r.totalRounds){r.finished=true;const w=winner(r);broadcast(roomId,{type:'game_over',winner:w?{name:w.name,score:w.score}:null,players:[...r.players.values()].map(({ws,...x})=>x)});}else broadcast(roomId,{type:'round_complete',round:r.round,totalRounds:r.totalRounds});}}}
- }catch(e){ws.send(JSON.stringify({type:'error',message:'Ошибка сообщения'}));}});ws.on('close',()=>{if(roomId&&rooms.has(roomId)){const r=rooms.get(roomId);const wasHost=ws.playerId===r.hostId;r.players.delete(ws.playerId);if(wasHost){const next=r.players.values().next().value;if(next){r.hostId=next.id;next.isHost=true;next.ws.send(JSON.stringify({type:'host_granted'}));}else r.hostId=null;}broadcast(roomId,snapshot(roomId));}});});
+ }catch(e){ws.send(JSON.stringify({type:'error',message:'Ошибка сообщения'}));}});ws.on('close',()=>{if(roomId&&rooms.has(roomId)){const r=rooms.get(roomId);const wasHost=ws.playerId===r.hostId;r.players.delete(ws.playerId);if(wasHost){r.hostId=null;r.players.forEach(p=>p.isHost=false);}broadcast(roomId,snapshot(roomId));}});});
 server.listen(PORT,()=>console.log(`Quiz Live: http://localhost:${PORT}`));
